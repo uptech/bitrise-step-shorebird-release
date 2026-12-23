@@ -9,10 +9,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/bitrise-io/go-utils/command"
 	"github.com/bitrise-io/go-utils/log"
+	"gopkg.in/yaml.v3"
 )
 
 const shorebirdInstallScript = `curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/shorebirdtech/install/main/install.sh | bash`
@@ -115,20 +117,115 @@ func detectFlutterVersion() (string, error) {
 	return v.FrameworkVersion, nil
 }
 
+// shorebirdYamlFlutterVersion returns the top-level flutter_version pinned in the project's shorebird.yaml,
+// or "" if there is none. It's read as the text written (so `3.40` stays "3.40", not the float 3.4),
+// matching how the Shorebird CLI reads it.
+func shorebirdYamlFlutterVersion(projectLocation string) (string, error) {
+	content, err := os.ReadFile(filepath.Join(projectLocation, "shorebird.yaml"))
+	if err != nil {
+		return "", err
+	}
+	var doc struct {
+		FlutterVersion string `yaml:"flutter_version"`
+	}
+	if err := yaml.Unmarshal(content, &doc); err != nil {
+		return "", fmt.Errorf("parse shorebird.yaml: %w", err)
+	}
+	return strings.TrimSpace(doc.FlutterVersion), nil
+}
+
 // runShorebirdCommand runs the shorebird CLI with the given args, streaming stdout/stderr live to the
-// console while also capturing both streams into the returned string, so it can be scraped for outputs
-// later. Both streams are captured (not just stdout) because Shorebird's mason_logger-based progress
-// output - including the "Release Version: X" line - is written to stderr, not stdout.
-func runShorebirdCommand(shorebirdBin, dir string, args []string) (string, error) {
-	var buf bytes.Buffer
+// console while also capturing each stream separately. Under `--json`, stdout carries only the JSON
+// envelope and all human-readable progress output goes to stderr.
+func runShorebirdCommand(shorebirdBin, dir string, args []string) (stdout, stderr string, err error) {
+	var outBuf, errBuf bytes.Buffer
 	cmd := command.New(shorebirdBin, args...).
 		SetDir(dir).
-		SetStdout(io.MultiWriter(os.Stdout, &buf)).
-		SetStderr(io.MultiWriter(os.Stderr, &buf))
+		SetStdout(io.MultiWriter(os.Stdout, &outBuf)).
+		SetStderr(io.MultiWriter(os.Stderr, &errBuf))
 
 	log.Donef("$ %s", cmd.PrintableCommandArgs())
-	err := cmd.Run()
-	return buf.String(), err
+	err = cmd.Run()
+	return outBuf.String(), errBuf.String(), err
+}
+
+// releaseEnvelope is the `shorebird --json release` output. Its data holds `releases` when a release was
+// published, `manifests` with --no-upload, or `dry_run` and `release_version` for a dry run.
+type releaseEnvelope struct {
+	Status string `json:"status"`
+	Data   struct {
+		DryRun         bool   `json:"dry_run"`
+		ReleaseVersion string `json:"release_version"`
+		Releases       []struct {
+			ID             int    `json:"id"`
+			Version        string `json:"version"`
+			FlutterVersion string `json:"flutter_version"`
+		} `json:"releases"`
+		Manifests []struct {
+			Platform       string   `json:"platform"`
+			ReleaseVersion string   `json:"release_version"`
+			Path           string   `json:"path"`
+			FilesToSign    []string `json:"files_to_sign"`
+		} `json:"manifests"`
+	} `json:"data"`
+}
+
+// releaseManifest is a release built with --no-upload, with paths resolved to absolute ones.
+type releaseManifest struct {
+	path        string
+	filesToSign []string
+}
+
+type releaseResult struct {
+	releaseID      string
+	releaseVersion string
+	flutterVersion string
+	manifests      []releaseManifest
+}
+
+// parseReleaseEnvelope parses the JSON envelope `shorebird --json release` writes to stdout. Relative
+// manifest paths are resolved against dir (the directory the CLI ran in); files to sign are listed relative
+// to the project for a build left in place, and relative to the manifest's own directory for an export.
+func parseReleaseEnvelope(stdout, dir string, exported bool) (releaseResult, error) {
+	var env releaseEnvelope
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &env); err != nil {
+		return releaseResult{}, fmt.Errorf("parse shorebird JSON output: %w", err)
+	}
+	if env.Status != "success" {
+		return releaseResult{}, fmt.Errorf("shorebird JSON output has status %q", env.Status)
+	}
+
+	var res releaseResult
+	if env.Data.DryRun {
+		res.releaseVersion = env.Data.ReleaseVersion
+	}
+	if n := len(env.Data.Releases); n > 0 {
+		r := env.Data.Releases[n-1]
+		res.releaseID = strconv.Itoa(r.ID)
+		res.releaseVersion = r.Version
+		res.flutterVersion = r.FlutterVersion
+	}
+	for _, m := range env.Data.Manifests {
+		path := absUnder(dir, m.Path)
+		base := dir
+		if exported {
+			base = filepath.Dir(path)
+		}
+		manifest := releaseManifest{path: path}
+		for _, f := range m.FilesToSign {
+			manifest.filesToSign = append(manifest.filesToSign, absUnder(base, f))
+		}
+		res.manifests = append(res.manifests, manifest)
+		res.releaseVersion = m.ReleaseVersion
+	}
+	return res, nil
+}
+
+func absUnder(dir, path string) string {
+	if filepath.IsAbs(path) {
+		return path
+	}
+	return filepath.Join(dir, path)
 }
 
 var (
@@ -137,8 +234,8 @@ var (
 )
 
 // parseShorebirdOutput best-effort scrapes a release version out of the Shorebird CLI's human-readable
-// stdout/stderr. Shorebird has no machine-readable --json output for `release`, so this is inherently
-// fragile - callers must treat an empty result as "not found", never as an error.
+// output. It's only a fallback for when the --json envelope can't be parsed, so callers must treat an empty
+// result as "not found", never as an error.
 func parseShorebirdOutput(stdout string) (releaseVersion string) {
 	clean := ansiRe.ReplaceAllString(stdout, "")
 	if m := releaseVersionRe.FindStringSubmatch(clean); len(m) == 2 {

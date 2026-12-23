@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/bitrise-io/go-steputils/stepconf"
 	"github.com/bitrise-io/go-steputils/tools"
@@ -29,6 +30,14 @@ type config struct {
 	DryRun                bool     `env:"dry_run,opt[true,false]"`
 	AdditionalParams      string   `env:"additional_params"`
 	AndroidTargetPlatform []string `env:"android_target_platform_list,multiline"`
+	PatchGroups           []string `env:"patch_group_list,multiline"`
+	NativeCache           bool     `env:"native_cache,opt[true,false]"`
+	PatchSigning          bool     `env:"patch_signing,opt[true,false]"`
+	PublicKeyPath         string   `env:"public_key_path"`
+
+	ReleaseMode      string   `env:"release_mode,opt[build_and_upload,build_only,upload_only]"`
+	ExportDir        string   `env:"export_dir"`
+	ReleaseManifests []string `env:"release_manifest_list,multiline"`
 
 	IOSCodesign           bool     `env:"ios_codesign,opt[true,false]"`
 	IOSCodesignIdentity   string   `env:"ios_codesign_identity"`
@@ -40,6 +49,51 @@ type config struct {
 	AndroidOutputType       string   `env:"android_output_type,opt[apk,appbundle]"`
 	AndroidAdditionalParams string   `env:"android_additional_params"`
 	AndroidOutputPattern    []string `env:"android_output_pattern,multiline"`
+}
+
+const (
+	releaseModeBuildAndUpload = "build_and_upload"
+	releaseModeBuildOnly      = "build_only"
+	releaseModeUploadOnly     = "upload_only"
+
+	shorebirdAPIKeyPrefix = "sb_api_"
+)
+
+// validateConfig catches input combinations the Shorebird CLI would refuse, before spending time on a
+// Flutter build.
+func validateConfig(cfg config) error {
+	token := string(cfg.ShorebirdToken)
+	if token == "" {
+		return fmt.Errorf("shorebird_token is empty. Set the 'Shorebird API token' input to a Shorebird Console API key (Account > API Keys), stored as a Bitrise Secret")
+	}
+	if !strings.HasPrefix(token, shorebirdAPIKeyPrefix) {
+		return fmt.Errorf("shorebird_token is not a Shorebird API key (API keys start with %s). Legacy `shorebird login:ci` tokens are no longer accepted - create an API key in the Shorebird Console (Account > API Keys) and store it as a Bitrise Secret", shorebirdAPIKeyPrefix)
+	}
+	if !cfg.PatchSigning && cfg.PublicKeyPath != "" {
+		return fmt.Errorf("patch_signing is false but public_key_path is set - a release can't be both unsigned and signed with your key")
+	}
+
+	switch cfg.ReleaseMode {
+	case releaseModeBuildOnly:
+		if cfg.DryRun {
+			return fmt.Errorf("dry_run can't be combined with release_mode: build_only")
+		}
+		if len(cfg.PatchGroups) > 0 {
+			return fmt.Errorf("patch_group_list requires publishing the release - set it on the upload_only run instead of build_only")
+		}
+	case releaseModeUploadOnly:
+		if len(cfg.ReleaseManifests) == 0 {
+			return fmt.Errorf("release_mode is upload_only but release_manifest_list is empty - set it to the manifest(s) (or export directories) a build_only run produced, e.g. $SHOREBIRD_RELEASE_MANIFEST_PATH_LIST")
+		}
+		if cfg.DryRun {
+			return fmt.Errorf("dry_run can't be combined with release_mode: upload_only")
+		}
+	default:
+		if cfg.ExportDir != "" {
+			return fmt.Errorf("export_dir is only used with release_mode: build_only")
+		}
+	}
+	return nil
 }
 
 func failf(msg string, args ...interface{}) {
@@ -67,8 +121,8 @@ func main() {
 		failf("Process config: project path does not exist")
 	}
 
-	if string(cfg.ShorebirdToken) == "" {
-		failf("Process config: shorebird_token is empty. Set the 'Shorebird API token' input to a Shorebird Console API key (Account > API Keys), stored as a Bitrise Secret.")
+	if err := validateConfig(cfg); err != nil {
+		failf("Process config: %s", err)
 	}
 	if err := os.Setenv("SHOREBIRD_TOKEN", string(cfg.ShorebirdToken)); err != nil {
 		failf("Process config: failed to set SHOREBIRD_TOKEN env var: %s", err)
@@ -92,21 +146,60 @@ func main() {
 		log.Donef("- SHOREBIRD_CLI_REVISION: %s", rev)
 	}
 
-	if err := verifyShorebirdProject(projectLocationAbs); err != nil {
+	var results []releaseResult
+	if cfg.ReleaseMode == releaseModeUploadOnly {
+		results = uploadReleases(cfg, shorebirdBin, projectLocationAbs)
+	} else {
+		results = buildReleases(cfg, shorebirdBin, projectLocationAbs)
+	}
+	exportReleaseOutputs(results)
+}
+
+// resolveFlutterVersion returns the value to pass as --flutter-version, or "" to let Shorebird use the
+// flutter_version pinned in shorebird.yaml.
+func resolveFlutterVersion(cfg config, projectLocation string) (string, error) {
+	if cfg.FlutterVersion != "" {
+		return cfg.FlutterVersion, nil
+	}
+
+	pin, err := shorebirdYamlFlutterVersion(projectLocation)
+	if err != nil {
+		return "", err
+	}
+	if pin != "" {
+		log.Donef("- Using flutter_version %s pinned in shorebird.yaml", pin)
+		return "", nil
+	}
+
+	flutterVersion, err := detectFlutterVersion()
+	if err != nil {
+		return "", err
+	}
+	log.Donef("- Detected Flutter version: %s", flutterVersion)
+	return flutterVersion, nil
+}
+
+// buildReleases runs `shorebird release` for each selected platform, publishing the release
+// (build_and_upload) or only building it and writing its manifest (build_only), and exports the built
+// artifacts.
+func buildReleases(cfg config, shorebirdBin, projectLocation string) []releaseResult {
+	if err := verifyShorebirdProject(projectLocation); err != nil {
 		failf("Process config: %s", err)
 	}
 
-	var flutterVersion string
-	if cfg.FlutterVersion != "" {
-		flutterVersion = cfg.FlutterVersion
-	} else {
-		fmt.Println()
-		log.Infof("Detecting installed Flutter version")
-		flutterVersion, err = detectFlutterVersion()
+	if cfg.ExportDir != "" {
+		exportDirAbs, err := filepath.Abs(cfg.ExportDir)
 		if err != nil {
-			failf("Process config: %s", err)
+			failf("Process config: failed to get absolute path of export_dir %s: %s", cfg.ExportDir, err)
 		}
-		log.Donef("- Detected Flutter version: %s", flutterVersion)
+		cfg.ExportDir = exportDirAbs
+	}
+
+	fmt.Println()
+	log.Infof("Resolving Flutter version")
+	flutterVersion, err := resolveFlutterVersion(cfg, projectLocation)
+	if err != nil {
+		failf("Process config: %s", err)
 	}
 
 	if cfg.Platform == "ios" || cfg.Platform == "both" {
@@ -115,7 +208,7 @@ func main() {
 		}
 	}
 
-	var releaseVersion string
+	var results []releaseResult
 	for _, spec := range platformSpecs(cfg) {
 		if !spec.buildable(cfg.Platform) {
 			continue
@@ -128,39 +221,101 @@ func main() {
 
 		fmt.Println()
 		log.Infof("Shorebird release: %s", spec.displayName)
-		stdout, err := runShorebirdCommand(shorebirdBin, projectLocationAbs, args)
+		stdout, stderr, err := runShorebirdCommand(shorebirdBin, projectLocation, args)
 		if err != nil {
 			failf("Run: shorebird release failed for %s: %s", spec.displayName, err)
 		}
-
-		if rv := parseShorebirdOutput(stdout); rv != "" {
-			releaseVersion = rv
-		}
+		results = append(results, releaseResultFrom(stdout, stderr, projectLocation, exportDirFor(cfg, spec) != ""))
 
 		fmt.Println()
 		log.Infof("Export %s artifact", spec.displayName)
 
-		artifacts, err := findArtifacts(projectLocationAbs, spec.outputPathPatterns)
+		artifacts, err := findArtifacts(projectLocation, spec.outputPathPatterns)
 		if err != nil {
 			failf("Export outputs: failed to find artifacts: %s", err)
 		}
 		if len(artifacts) < 1 {
 			failf(`Export outputs: artifact path pattern (%s) did not match any artifacts on the path (%s).
-Check that the output pattern and 'Project Location' are correct.`, spec.outputPathPatterns, projectLocationAbs)
+Check that the output pattern and 'Project Location' are correct.`, spec.outputPathPatterns, projectLocation)
 		}
 
 		if err := exportArtifacts(cfg, spec, artifacts); err != nil {
 			failf("Export outputs: failed to export %s artifacts: %s", spec.displayName, err)
 		}
 	}
+	return results
+}
 
-	if releaseVersion != "" {
-		if err := tools.ExportEnvironmentWithEnvman("SHOREBIRD_RELEASE_VERSION", releaseVersion); err != nil {
-			log.Warnf("Failed to export SHOREBIRD_RELEASE_VERSION: %s", err)
-		} else {
-			log.Donef("- SHOREBIRD_RELEASE_VERSION: %s", releaseVersion)
+// uploadReleases publishes releases built earlier in build_only mode, one `shorebird release
+// --upload-from` per manifest. No Flutter or shorebird.yaml is needed: the build is fixed in the manifest.
+func uploadReleases(cfg config, shorebirdBin, projectLocation string) []releaseResult {
+	var results []releaseResult
+	for _, manifest := range cfg.ReleaseManifests {
+		manifestAbs, err := filepath.Abs(manifest)
+		if err != nil {
+			failf("Process config: failed to get absolute path of release manifest %s: %s", manifest, err)
 		}
-	} else {
-		log.Debugf("Could not parse a release version from the Shorebird CLI's output")
+
+		fmt.Println()
+		log.Infof("Shorebird release: upload %s", manifestAbs)
+		stdout, stderr, err := runShorebirdCommand(shorebirdBin, projectLocation, buildUploadArgs(cfg, manifestAbs))
+		if err != nil {
+			failf("Run: shorebird release --upload-from failed for %s: %s", manifestAbs, err)
+		}
+		results = append(results, releaseResultFrom(stdout, stderr, projectLocation, false))
 	}
+	return results
+}
+
+// releaseResultFrom reads a release's result from the CLI's --json envelope, falling back to scraping the
+// release version out of its human-readable output if the envelope can't be parsed.
+func releaseResultFrom(stdout, stderr, dir string, exported bool) releaseResult {
+	res, err := parseReleaseEnvelope(stdout, dir, exported)
+	if err != nil {
+		log.Warnf("Failed to read the Shorebird CLI's JSON output, falling back to parsing its logs: %s", err)
+		res.releaseVersion = parseShorebirdOutput(stderr)
+	}
+	return res
+}
+
+// exportReleaseOutputs exports the Step's release outputs. When several platforms were released, the
+// scalar outputs come from the last one (they share one release version).
+func exportReleaseOutputs(results []releaseResult) {
+	var releaseID, releaseVersion, flutterVersion string
+	var manifests, filesToSign []string
+	for _, res := range results {
+		if res.releaseID != "" {
+			releaseID = res.releaseID
+		}
+		if res.releaseVersion != "" {
+			releaseVersion = res.releaseVersion
+		}
+		if res.flutterVersion != "" {
+			flutterVersion = res.flutterVersion
+		}
+		for _, m := range res.manifests {
+			manifests = append(manifests, m.path)
+			filesToSign = append(filesToSign, m.filesToSign...)
+		}
+	}
+
+	fmt.Println()
+	log.Infof("Export Shorebird release outputs")
+	exportOutput("SHOREBIRD_RELEASE_VERSION", releaseVersion)
+	exportOutput("SHOREBIRD_RELEASE_ID", releaseID)
+	exportOutput("SHOREBIRD_RELEASE_FLUTTER_VERSION", flutterVersion)
+	exportOutput("SHOREBIRD_RELEASE_MANIFEST_PATH_LIST", strings.Join(manifests, "\n"))
+	exportOutput("SHOREBIRD_RELEASE_FILES_TO_SIGN_LIST", strings.Join(filesToSign, "\n"))
+}
+
+func exportOutput(name, value string) {
+	if value == "" {
+		log.Debugf("- %s: not available", name)
+		return
+	}
+	if err := tools.ExportEnvironmentWithEnvman(name, value); err != nil {
+		log.Warnf("Failed to export %s: %s", name, err)
+		return
+	}
+	log.Donef("- %s: %s", name, strings.ReplaceAll(value, "\n", "|"))
 }

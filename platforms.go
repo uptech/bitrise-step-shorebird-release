@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -39,14 +40,37 @@ func platformSpecs(cfg config) []platformSpec {
 	}
 }
 
+// exportDirFor returns the --export-dir for one platform's build-only release: the configured export
+// directory itself, or a per-platform subdirectory of it when releasing both platforms, since Shorebird
+// exports one platform per directory.
+func exportDirFor(cfg config, spec platformSpec) string {
+	if cfg.ExportDir == "" {
+		return ""
+	}
+	if cfg.Platform == "both" {
+		return filepath.Join(cfg.ExportDir, spec.platformArg)
+	}
+	return cfg.ExportDir
+}
+
 // buildReleaseArgs constructs the full argv (excluding the "shorebird" binary itself) for a single
 // `shorebird release <platform>` invocation, mirroring https://docs.shorebird.dev/code-push/release/'s
-// Options / iOS-specific options.
+// Options / iOS-specific options. `--json` is a global flag, so it goes before the `release` command.
 func buildReleaseArgs(cfg config, spec platformSpec, flutterVersion string) ([]string, error) {
-	args := []string{"release", spec.platformArg}
+	args := []string{"--json", "release", spec.platformArg}
 
 	if cfg.DryRun {
 		args = append(args, "--dry-run")
+	}
+	if cfg.ReleaseMode == releaseModeBuildOnly {
+		args = append(args, "--no-upload")
+		if dir := exportDirFor(cfg, spec); dir != "" {
+			args = append(args, "--export-dir="+dir)
+		}
+	} else {
+		for _, group := range cfg.PatchGroups {
+			args = append(args, "--patch-group="+group)
+		}
 	}
 	if cfg.Target != "" {
 		args = append(args, "-t", cfg.Target)
@@ -74,6 +98,15 @@ func buildReleaseArgs(cfg config, spec platformSpec, flutterVersion string) ([]s
 	}
 	if flutterVersion != "" {
 		args = append(args, "--flutter-version="+flutterVersion)
+	}
+	if !cfg.PatchSigning {
+		args = append(args, "--no-patch-signing")
+	}
+	if cfg.PublicKeyPath != "" {
+		args = append(args, "--public-key-path="+cfg.PublicKeyPath)
+	}
+	if cfg.NativeCache {
+		args = append(args, "--native-cache")
 	}
 
 	if spec.platformArg == "android" {
@@ -117,4 +150,15 @@ func buildReleaseArgs(cfg config, spec platformSpec, flutterVersion string) ([]s
 	}
 
 	return args, nil
+}
+
+// buildUploadArgs constructs the argv for publishing a release built earlier in build-only mode. Shorebird
+// refuses build options with --upload-from (they're fixed in the manifest), so only patch groups are
+// passed along.
+func buildUploadArgs(cfg config, manifest string) []string {
+	args := []string{"--json", "release", "--upload-from=" + manifest}
+	for _, group := range cfg.PatchGroups {
+		args = append(args, "--patch-group="+group)
+	}
+	return args
 }
